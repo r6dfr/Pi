@@ -1,0 +1,42 @@
+name: Build PipaFuck PC
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build EXE (requests administrator rights)
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --uac-admin
+          --name PipaFuck --icon assets/app.ico
+          --add-data "assets;assets" main.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PipaFuck-PC
+          path: dist/PipaFuck.exe
+
+      - name: Publish release (stable download link)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pc-${{ github.run_number }}
+          name: PipaFuck PC build ${{ github.run_number }}
+          files: dist/PipaFuck.exe
+          make_latest: true
