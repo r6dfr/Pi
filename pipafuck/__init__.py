@@ -1,0 +1,2 @@
+APP_NAME = "PipaFuck PC"
+APP_VERSION = "2.0"

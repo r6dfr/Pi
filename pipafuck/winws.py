@@ -1,0 +1,167 @@
+"""Управление процессом winws.exe, службой zapret, DNS Windows и автозапуском."""
+import json
+import os
+import subprocess
+import sys
+import time
+
+CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
+IS_WIN = os.name == "nt"
+
+
+def _flags():
+    return CREATE_NO_WINDOW if IS_WIN else 0
+
+
+def run(cmd, timeout=30):
+    """(код, вывод). Никогда не бросает исключений."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=_flags(), stdin=subprocess.DEVNULL)
+        out = (p.stdout or b"") + (p.stderr or b"")
+        for enc in ("utf-8", "cp866", "cp1251"):
+            try:
+                return p.returncode, out.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return p.returncode, out.decode("utf-8", errors="replace")
+    except Exception as e:  # noqa: BLE001
+        return -1, str(e)
+
+
+def is_admin():
+    if not IS_WIN:
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ---------------------------------------------------------------- winws.exe
+
+ENGINE_NAMES = ("winws2.exe", "winws.exe")
+
+
+def engine_exe(root):
+    for name in ENGINE_NAMES:
+        p = os.path.join(root, "bin", name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def winws_running():
+    if not IS_WIN:
+        return False
+    _rc, out = run(["tasklist", "/NH"])
+    low = out.lower()
+    return any(name in low for name in ENGINE_NAMES)
+
+
+def kill_winws():
+    if IS_WIN:
+        for name in ENGINE_NAMES:
+            run(["taskkill", "/F", "/IM", name, "/T"])
+        run(["sc", "stop", "WinDivert"])   # освобождаем драйвер перехвата, как это делает service.bat
+        time.sleep(0.6)
+
+
+def start_winws(root, args, detached=False, settle=2.2):
+    """Запускает winws2.exe/winws.exe. Popen или None, если процесс сразу завершился (ошибка аргументов/драйвера)."""
+    exe = engine_exe(root)
+    if exe is None:
+        return None
+    flags = (DETACHED_PROCESS | CREATE_NO_WINDOW) if (detached and IS_WIN) else _flags()
+    try:
+        proc = subprocess.Popen([exe] + list(args), cwd=os.path.join(root, "bin"), creationflags=flags,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        return None
+    time.sleep(settle)
+    if proc.poll() is not None:
+        return None
+    return proc
+
+
+# ---------------------------------------------------------------- служба zapret (если ставили service.bat)
+
+def service_running(name="zapret"):
+    if not IS_WIN:
+        return False
+    _rc, out = run(["sc", "query", name])
+    return "RUNNING" in out
+
+
+def stop_service(name="zapret"):
+    run(["sc", "stop", name])
+    time.sleep(1.0)
+
+
+def start_service(name="zapret"):
+    run(["sc", "start", name])
+
+
+# ---------------------------------------------------------------- DNS
+
+def _ps(script, timeout=30):
+    return run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], timeout)
+
+
+def primary_iface():
+    """Индекс интерфейса с маршрутом по умолчанию."""
+    _rc, out = _ps("(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | "
+                   "Select-Object -First 1).InterfaceIndex")
+    try:
+        return int(out.strip().splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def get_dns(iface):
+    _rc, out = _ps("(Get-DnsClientServerAddress -InterfaceIndex %d -AddressFamily IPv4).ServerAddresses | "
+                   "ConvertTo-Json -Compress" % iface)
+    try:
+        data = json.loads(out.strip() or "[]")
+        return [data] if isinstance(data, str) else list(data)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def set_dns(iface, servers):
+    quoted = ",".join("'%s'" % s for s in servers)
+    rc, out = _ps("Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses (%s)" % (iface, quoted))
+    run(["ipconfig", "/flushdns"])
+    return rc == 0, out
+
+
+def reset_dns(iface):
+    rc, out = _ps("Set-DnsClientServerAddress -InterfaceIndex %d -ResetServerAddresses" % iface)
+    run(["ipconfig", "/flushdns"])
+    return rc == 0, out
+
+
+# ---------------------------------------------------------------- автозапуск (планировщик заданий)
+
+TASK = "PipaFuckAuto"
+
+
+def exe_path():
+    return sys.executable if getattr(sys, "frozen", False) else os.path.abspath(sys.argv[0])
+
+
+def autostart_enable():
+    tr = '"%s" --autostart' % exe_path()
+    rc, out = run(["schtasks", "/Create", "/F", "/TN", TASK, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", tr])
+    return rc == 0, out
+
+
+def autostart_disable():
+    rc, out = run(["schtasks", "/Delete", "/F", "/TN", TASK])
+    return rc == 0, out
+
+
+def autostart_enabled():
+    rc, _out = run(["schtasks", "/Query", "/TN", TASK])
+    return rc == 0
