@@ -74,7 +74,7 @@ class App:
         self.root = tk.Tk()
         self.root.title("%s v%s" % (APP_NAME, APP_VERSION))
         self.root.configure(bg=BG)
-        self.root.geometry("1040x760")
+        self.root.geometry("1040x800")
         self.root.minsize(960, 700)
         try:
             self.root.iconbitmap(resource_path(os.path.join("assets", "app.ico")))
@@ -128,6 +128,7 @@ class App:
         btn(6, 1, "Вернуть DNS как было", self.tuner.restore_dns)
         btn(7, 0, "Обновить пакет стратегий", lambda: self.job(self._update_bundle))
         btn(7, 1, "Указать архив вручную", self.pick_zip)
+        btn(8, 0, "Исключение для Защитника Windows", self.defender_exclusion, span=2)
 
         self.tg_var = tk.BooleanVar(value=config.load().get("telegram_rules", True))
         self.auto_var = tk.BooleanVar(value=False)
@@ -180,6 +181,18 @@ class App:
             self.tuner.log("Пакет установлен из файла. Запустите подбор.")
         self.job(work)
 
+    def defender_exclusion(self):
+        folder = os.path.dirname(bundle.BUNDLE_DIR)
+        if not messagebox.askyesno(
+                APP_NAME,
+                "Защитник Windows часто удаляет драйвер WinDivert (WinDivert64.sys) как «потенциально нежелательный», "
+                "после чего обход не запускается.\n\nДобавить папку\n%s\nв исключения Защитника?" % folder):
+            return
+        os.makedirs(folder, exist_ok=True)
+        ok, out = winws.add_defender_exclusion(folder)
+        self.tuner.log("Исключение добавлено: %s. Нажмите «Обновить пакет стратегий», чтобы файлы скачались заново." % folder
+                       if ok else "Не удалось добавить исключение: %s" % out.strip()[:200])
+
     def toggle(self):
         if self.tuner.busy:
             return
@@ -188,7 +201,8 @@ class App:
             self.tuner.log("Обход выключен")
         elif config.load().get("best"):
             ok = self.tuner.start_best()
-            self.tuner.log("Обход включён" if ok else "Не удалось запустить winws2.exe (права администратора? антивирус?)")
+            if ok:
+                self.tuner.log("Обход включён")
         else:
             messagebox.showinfo(APP_NAME, "Сначала нажмите «Подобрать (быстро)» или «Полный перебор».")
 

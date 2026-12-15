@@ -1,4 +1,5 @@
 """Подбор: пресеты Flowseal + генетический поиск новых стратегий + пары «стратегия × DNS» + донастройка под симптомы."""
+import os
 import random
 import threading
 import time
@@ -30,6 +31,7 @@ class Tuner:
         self.log_seq = 0
         self._lock = threading.Lock()
         self._service_was = False
+        self._seen_errors = set()
 
     # ------------------------------------------------------------ вспомогательное
     def log(self, text):
@@ -84,11 +86,22 @@ class Tuner:
             root, tag = bundle.download_latest(lambda d, t: self.set_progress("Скачиваю пакет zapret…", d, t))
             self.log("Установлен пакет %s" % tag)
         cfg = config.load()
+        created = bundle.ensure_user_lists(root)
+        if created:
+            self.log("Созданы служебные списки (как делает service.bat): %s" % ", ".join(created))
         bundle.ensure_telegram_rules(root, cfg.get("telegram_rules", True))
+        for problem in bundle.check_files(root):
+            self.log("⚠ %s" % problem)
+        if not winws.bfe_running():
+            self.log("⚠ Служба Base Filtering Engine (BFE) не запущена — без неё обход не работает")
+        if winws.ensure_tcp_timestamps():
+            self.log("Включены TCP timestamps (нужны стратегиям с tcp_ts/fooling=ts)")
         if winws.service_running():
             self.log("Остановлена служба zapret (чтобы не мешала проверкам)")
             winws.stop_service()
         winws.kill_winws()
+        if winws.cleanup_windivert():
+            self.log("Удалена зависшая служба WinDivert")
         return root
 
     def _start_best_quiet(self):
@@ -137,6 +150,8 @@ class Tuner:
             return False
         winws.kill_winws()
         proc = winws.start_winws(root, best["args"], detached=True)
+        if proc is None:
+            self.log("Обход не запустился — %s" % (winws.LAST_ERROR or "причина неизвестна"))
         return proc is not None
 
     def stop(self):
@@ -154,10 +169,22 @@ class Tuner:
         return ok_dns and ok_run
 
     # ------------------------------------------------------------ замер стратегии
-    def _measure_strategy(self, root, args, resolved):
+    def _start_logged(self, root, args, name):
         proc = winws.start_winws(root, args)
         if proc is None:
             winws.kill_winws()
+            err = winws.LAST_ERROR or "причина неизвестна"
+            key = err[:120]
+            if key not in self._seen_errors:       # одинаковую ошибку выводим один раз
+                self._seen_errors.add(key)
+                self.log("%s: движок не запустился — %s" % (name, err))
+            else:
+                self.log("%s: не запустился (та же причина)" % name)
+        return proc
+
+    def _measure_strategy(self, root, args, resolved, name="?"):
+        proc = self._start_logged(root, args, name)
+        if proc is None:
             return None
         try:
             return probe.measure(resolved)
@@ -215,17 +242,33 @@ class Tuner:
         for i, s in enumerate(strategies):
             self._check()
             self.set_progress("Стратегия %d из %d: %s" % (i + 1, len(strategies), s["name"]), i, len(strategies))
-            m = self._measure_strategy(root, s["args"], resolved[base_dns])
+            m = self._measure_strategy(root, s["args"], resolved[base_dns], s["name"])
             tried.add(tuple(s["args"]))
             if m is None:
-                self.log("%s: winws не запустился (пропуск)" % s["name"])
                 continue
-            stage1.append({"name": s["name"], "args": s["args"], "dns": base_dns, "m": m})
+            stage1.append({"name": s["name"], "args": s["args"], "dns": base_dns, "m": m, "bat": s.get("bat"), "ws": s.get("ws")})
         if not stage1:
-            raise RuntimeError("Движок (winws2.exe) не запускается: проверьте права администратора и антивирус (WinDivert)")
+            raise RuntimeError("Движок не запускается ни с одним пресетом. Последняя причина: %s. Проверьте права администратора и антивирус (WinDivert)." % (winws.LAST_ERROR or "неизвестна"))
         reach = probe.reach_of([m0] + [e["m"] for e in stage1])
         ranked = self._rank(stage1, reach)
         self.log("Лучшая на этапе 1: %s — %d%% (%s)" % (ranked[0]["name"], ranked[0]["total"], fmt_groups(ranked[0]["per"])))
+
+        # ---- этап 1б: режимы YouTube WS (профиль для googlevideo) для трёх лучших пресетов
+        ws_tries = [e for e in ranked if e.get("bat")][:3]
+        for i, e in enumerate(ws_tries):
+            for mode in [m for m in bundle.WS_MODES if m != e.get("ws")]:
+                self._check()
+                self.set_progress("YouTube WS: %s [%s]" % (e["name"], mode), i, len(ws_tries))
+                args = bundle.parse_bat(os.path.join(root, e["bat"]), root, None, mode)
+                if not args or tuple(args) in tried:
+                    continue
+                tried.add(tuple(args))
+                m = self._measure_strategy(root, args, resolved[base_dns], "%s [%s]" % (e["name"], mode))
+                if m is not None:
+                    stage1.append({"name": "%s [%s]" % (e["name"].split(" [")[0], mode), "args": args, "dns": base_dns,
+                                   "m": m, "bat": e["bat"], "ws": mode})
+        reach = probe.reach_of([m0] + [e["m"] for e in stage1])
+        ranked = self._rank(stage1, reach)
 
         # ---- этап 2 (раунды 2+): генетический поиск, если ниже цели
         pool = genome.build_pool(strategies)
@@ -245,7 +288,7 @@ class Tuner:
                 self._check()
                 self.set_progress("Раунд %d (поиск): стратегия %d из %d" % (rnd_no, i + 1, len(fresh)), i, len(fresh))
                 tried.add(tuple(args))
-                m = self._measure_strategy(root, args, resolved[base_dns])
+                m = self._measure_strategy(root, args, resolved[base_dns], "gen-%d-%d" % (rnd_no, i + 1))
                 if m is not None:
                     batch.append({"name": "gen-%d-%d" % (rnd_no, i + 1), "args": args, "dns": base_dns, "m": m})
             reach = probe.reach_of([m0] + [e["m"] for e in allr + batch])
@@ -263,9 +306,8 @@ class Tuner:
         for i, f in enumerate(finalists):
             self._check()
             self.set_progress("Финал: стратегия %d из %d × %d DNS" % (i + 1, len(finalists), len(dns_final)), i, len(finalists))
-            proc = winws.start_winws(root, f["args"])
+            proc = self._start_logged(root, f["args"], f["name"])
             if proc is None:
-                winws.kill_winws()
                 continue
             try:
                 for d in dns_final:
@@ -374,9 +416,8 @@ class Tuner:
         for i, c in enumerate(cands):
             self._check()
             self.set_progress("%s: проверяю вариант %d из %d" % (title, i + 1, len(cands)), i, len(cands))
-            proc = winws.start_winws(root, c["args"])
+            proc = self._start_logged(root, c["args"], c["name"])
             if proc is None:
-                winws.kill_winws()
                 continue
             try:
                 r = probe.probe_problem(kind, resolved[base_dns])
@@ -396,9 +437,8 @@ class Tuner:
         for i, f in enumerate(finalists):
             self._check()
             self.set_progress("%s, финал: стратегия %d из %d × %d DNS" % (title, i + 1, len(finalists), len(dns_list)), i, len(finalists))
-            proc = winws.start_winws(root, f["args"])
+            proc = self._start_logged(root, f["args"], f["name"])
             if proc is None:
-                winws.kill_winws()
                 continue
             try:
                 for d in dns_list:

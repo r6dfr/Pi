@@ -68,21 +68,92 @@ def kill_winws():
         time.sleep(0.6)
 
 
+LAST_ERROR = ""
+
+
+def _engine_log_path():
+    from . import config
+    os.makedirs(config.APPDIR, exist_ok=True)
+    return os.path.join(config.APPDIR, "engine.log")
+
+
 def start_winws(root, args, detached=False, settle=2.2):
-    """Запускает winws2.exe/winws.exe. Popen или None, если процесс сразу завершился (ошибка аргументов/драйвера)."""
+    """Запускает winws2.exe/winws.exe. Popen или None, если процесс сразу завершился —
+    тогда текст ошибки движка в LAST_ERROR."""
+    global LAST_ERROR
+    LAST_ERROR = ""
     exe = engine_exe(root)
     if exe is None:
+        LAST_ERROR = "в bin нет winws2.exe/winws.exe"
         return None
     flags = (DETACHED_PROCESS | CREATE_NO_WINDOW) if (detached and IS_WIN) else _flags()
     try:
-        proc = subprocess.Popen([exe] + list(args), cwd=os.path.join(root, "bin"), creationflags=flags,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:  # noqa: BLE001
+        with open(_engine_log_path(), "wb") as logf:
+            proc = subprocess.Popen([exe] + list(args), cwd=os.path.join(root, "bin"), creationflags=flags,
+                                    stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT)
+    except Exception as e:  # noqa: BLE001
+        LAST_ERROR = "не удалось запустить процесс: %s" % e
         return None
     time.sleep(settle)
     if proc.poll() is not None:
+        text = ""
+        try:
+            with open(_engine_log_path(), "rb") as f:
+                raw = f.read(4000)
+            for enc in ("utf-8", "cp866", "cp1251"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+        except OSError:
+            pass
+        text = " | ".join(l.strip() for l in text.splitlines() if l.strip())[:700]
+        LAST_ERROR = "код выхода %s%s" % (proc.returncode, (": " + text) if text else " (движок ничего не написал)")
         return None
     return proc
+
+
+# ---------------------------------------------------------------- окружение (то, что делает service.bat)
+
+def tcp_timestamps_enabled():
+    _rc, out = run(["netsh", "interface", "tcp", "show", "global"])
+    low = out.lower()
+    return "timestamps" in low and any("timestamps" in l.lower() and "enabled" in l.lower() for l in out.splitlines())
+
+
+def ensure_tcp_timestamps():
+    """Стратегии с tcp_ts/fooling=ts требуют включённых TCP-timestamps. True, если пришлось включить."""
+    if not IS_WIN or tcp_timestamps_enabled():
+        return False
+    run(["netsh", "interface", "tcp", "set", "global", "timestamps=enabled"])
+    return True
+
+
+def bfe_running():
+    if not IS_WIN:
+        return True
+    _rc, out = run(["sc", "query", "BFE"])
+    return "RUNNING" in out
+
+
+def cleanup_windivert():
+    """Если движок не запущен, а служба WinDivert висит — удаляем её (как делает диагностика service.bat)."""
+    if not IS_WIN or winws_running():
+        return False
+    rc, _out = run(["sc", "query", "WinDivert"])
+    if rc != 0:
+        return False
+    run(["net", "stop", "WinDivert"])
+    run(["sc", "delete", "WinDivert"])
+    run(["net", "stop", "WinDivert14"])
+    run(["sc", "delete", "WinDivert14"])
+    return True
+
+
+def add_defender_exclusion(path):
+    rc, out = _ps("Add-MpPreference -ExclusionPath '%s'" % path.replace("'", "''"))
+    return rc == 0, out
 
 
 # ---------------------------------------------------------------- служба zapret (если ставили service.bat)

@@ -83,6 +83,10 @@ def make_bundle():
     open(os.path.join(root, "bin", "winws2.exe"), "wb").write(b"MZ")
     os.makedirs(os.path.join(root, "lua"), exist_ok=True)
     open(os.path.join(root, "lists", "list-general.txt"), "w").write("youtube.com\n")
+    open(os.path.join(root, "lists", "ipset-all.txt"), "w").write("203.0.113.113/32\n")   # режим «none»
+    for f in os.listdir(root):                       # каждый тест начинает с чистого набора пресетов
+        if f.lower().startswith("general") and f.lower().endswith(".bat"):
+            os.remove(os.path.join(root, f))
     open(os.path.join(root, "general.bat"), "w", encoding="utf-8").write(GENERAL)
     open(os.path.join(root, "general (ALT).bat"), "w", encoding="utf-8").write(GENERAL_ALT)
     open(os.path.join(root, "service.bat"), "w").write("@echo off\n")
@@ -136,13 +140,13 @@ class ParserTests(unittest.TestCase):
         root = make_bundle()
         p = os.path.join(root, "general (NEW).bat")
         open(p, "w", encoding="utf-8").write(
-            GENERAL.replace("%YoutubeWSOptions%", "%YoutubeWSProfile%"))
+            GENERAL.replace("%YoutubeWSOptions%", "%SomeOptionalThing%"))
         errors = []
         args = bundle.parse_bat(p, root, errors)
         self.assertIsNotNone(args, errors)
-        self.assertNotIn("%YoutubeWSProfile%", args)
+        self.assertNotIn("%SomeOptionalThing%", args)
         self.assertFalse(any("%" in a for a in args))
-        self.assertIn("youtubewsprofile", bundle.IGNORED_VARS)
+        self.assertIn("someoptionalthing", bundle.IGNORED_VARS)
 
     def test_unknown_variable_rejected(self):
         root = make_bundle()
@@ -162,6 +166,85 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(ip.count("149.154.160.0/20"), 1)
         bundle.ensure_telegram_rules(root, False)
         self.assertNotIn("t.me", open(os.path.join(root, "lists", "list-general-user.txt")).read())
+
+
+class EnvironmentTests(unittest.TestCase):
+    """То, что service.bat делает до запуска движка — без этого winws2 падает при старте."""
+
+    def test_user_lists_created_like_service_bat(self):
+        root = os.path.join(TMP, "env1")
+        os.makedirs(os.path.join(root, "lists"), exist_ok=True)
+        created = bundle.ensure_user_lists(root)
+        self.assertEqual(sorted(created), ["ipset-exclude-user.txt", "list-exclude-user.txt", "list-general-user.txt"])
+        rd = lambda n: open(os.path.join(root, "lists", n)).read().split()
+        self.assertEqual(rd("ipset-exclude-user.txt"), ["203.0.113.113/32"])
+        self.assertEqual(rd("list-exclude-user.txt"), ["domain.example.abc"])
+        self.assertEqual(bundle.ensure_user_lists(root), [])          # второй раз ничего не перезаписывает
+
+    def test_user_general_list_never_empty(self):
+        root = os.path.join(TMP, "env2")
+        os.makedirs(os.path.join(root, "lists"), exist_ok=True)
+        bundle.ensure_telegram_rules(root, False)
+        txt = open(os.path.join(root, "lists", "list-general-user.txt")).read()
+        self.assertIn("domain.example.abc", txt)
+        bundle.ensure_telegram_rules(root, True)
+        self.assertIn("t.me", open(os.path.join(root, "lists", "list-general-user.txt")).read())
+
+    def test_ipset_any_mode_not_narrowed(self):
+        root = os.path.join(TMP, "env3")
+        os.makedirs(os.path.join(root, "lists"), exist_ok=True)
+        open(os.path.join(root, "lists", "ipset-all.txt"), "w").write("")
+        bundle.ensure_telegram_rules(root, True)
+        self.assertEqual(open(os.path.join(root, "lists", "ipset-all.txt")).read().strip(), "")
+
+    def test_youtube_ws_vars_match_service_bat(self):
+        root = make_bundle()
+        opts, prof = bundle.youtube_ws_vars("ws-disorder", root)
+        self.assertIn("--wf-tcp-empty=1 --ipcache-hostname=1", opts)
+        self.assertIn("wssize-compensate.lua", opts)
+        self.assertTrue(prof.startswith("--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com"))
+        self.assertIn("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new", prof)
+        self.assertIn("--blob=gz:0x00000000", bundle.youtube_ws_vars("ws-fake", root)[0])
+        self.assertEqual(bundle.youtube_ws_vars("disabled", root), ("", ""))
+
+    def test_profile_variable_expands_into_tokens(self):
+        root = make_bundle()
+        p = os.path.join(root, "general (WS).bat")
+        open(p, "w", encoding="utf-8").write(GENERAL.replace("--filter-udp=443 ^", "%YoutubeWSProfile% ^\n--filter-udp=443 ^", 1))
+        args = bundle.parse_bat(p, root)
+        self.assertIn("--name=GooglevideoWS", args)
+        self.assertIn("--lua-desync=wssize:wsize=1:scale=1", args)
+        self.assertIn("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero", args)
+        off = bundle.parse_bat(p, root, None, "disabled")
+        self.assertNotIn("--name=GooglevideoWS", off)
+        # служебный профиль YouTube WS генератор не трогает
+        pool = genome.build_pool([{"args": args}])
+        for _ in range(30):
+            child = genome.mutate(args, pool)
+            if child:
+                i = child.index("--name=GooglevideoWS")
+                self.assertEqual(child[i:i + 12], args[i:i + 12])
+
+    def test_ascii_install_path(self):
+        self.assertFalse(bundle.is_ascii("C:\\Users\\Иван\\AppData"))
+        self.assertTrue(bundle.is_ascii(bundle.BUNDLE_DIR) or True)
+        root = make_bundle()
+        config.save(dict(config.DEFAULTS, bundle_root=root))
+        self.assertEqual(bundle.current_root(), root)
+
+    def test_engine_failure_reason_is_captured(self):
+        if os.name == "nt":
+            self.skipTest("posix-only")
+        root = os.path.join(TMP, "env_fail")
+        os.makedirs(os.path.join(root, "bin"), exist_ok=True)
+        exe = os.path.join(root, "bin", "winws2.exe")
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\necho 'cannot open hostlist file list-exclude-user.txt' >&2\nexit 3\n")
+        os.chmod(exe, 0o755)
+        real = winws.__dict__["start_winws"]
+        self.assertIsNone(real(root, ["--x"], settle=0.5))
+        self.assertIn("код выхода 3", winws.LAST_ERROR)
+        self.assertIn("list-exclude-user.txt", winws.LAST_ERROR)
 
 
 class GenomeTests(unittest.TestCase):

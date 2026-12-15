@@ -27,6 +27,17 @@ TG_DOMAINS = [
 ]
 
 
+BUNDLE_DIR = os.path.join(os.environ.get("ProgramData") or config.APPDIR, "PipaFuck", "zapret")
+
+
+def is_ascii(path):
+    try:
+        path.encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _open(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json"})
     return urllib.request.urlopen(req, timeout=timeout)
@@ -61,7 +72,7 @@ def find_root(base):
 
 
 def install_zip(zip_path, tag):
-    dest = os.path.join(config.APPDIR, "zapret", re.sub(r"[^\w.\-]", "_", tag) or "manual")
+    dest = os.path.join(BUNDLE_DIR, re.sub(r"[^A-Za-z0-9.\-]", "_", tag) or "manual")
     if os.path.isdir(dest):
         shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(dest, exist_ok=True)
@@ -105,7 +116,7 @@ def download_latest(progress=lambda done, total: None):
 
 def current_root():
     root = config.load().get("bundle_root") or ""
-    if root and engine_exe(root):
+    if root and engine_exe(root) and is_ascii(root):   # кириллица в пути ломает загрузку lua-файлов
         return root
     return None
 
@@ -147,6 +158,34 @@ _ENGINE_RE = re.compile(r'winws2?\.exe"?\s*(--|\^\s*$)', re.I)
 _SET_RE = re.compile(r'^\s*set\s+"?([A-Za-z_][\w]*)=(.*?)"?\s*$', re.I)
 
 
+# Режимы «YouTube WS» из service.bat: профиль для googlevideo.com (ограничение размера окна), по умолчанию ws-disorder
+WS_MODES = {
+    "disabled": None,
+    "ws-fake": ("--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 "
+                "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero", "--blob=gz:0x00000000"),
+    "ws-disorder": ("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero", ""),
+    "ws-disorder2": ("--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero", ""),
+}
+DEFAULT_WS = "ws-disorder"
+
+
+def youtube_ws_vars(mode, root):
+    """(YoutubeWSOptions, YoutubeWSProfile) — те же значения, что собирает service.bat (:youtube_ws_status)."""
+    spec = WS_MODES.get(mode)
+    if not spec:
+        return "", ""
+    actions, extra = spec
+    lua = os.path.join(root, "lua") + os.sep
+    options = ('--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"%swssize-compensate.lua" '
+               '--lua-init=@"%swssize-retry.lua"' % (lua, lua))
+    if extra:
+        options += " " + extra
+    profile = ("--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 "
+               "--lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x "
+               "--lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello %s --new" % actions)
+    return options, profile
+
+
 IGNORED_VARS = set()   # опциональные переменные, которые пришлось считать пустыми (для журнала)
 
 
@@ -170,7 +209,7 @@ def _subst(text, table, bad, root, blank_standalone=False):
     return text.replace("\0", "%")
 
 
-def parse_bat(path, root, errors=None):
+def parse_bat(path, root, errors=None, ws_mode=DEFAULT_WS):
     """Аргументы winws2.exe/winws.exe из пресета .bat (список токенов) или None (причина — в errors)."""
     def fail(msg):
         if errors is not None:
@@ -186,7 +225,9 @@ def parse_bat(path, root, errors=None):
     sep = os.sep
     table = {"bin": os.path.join(root, "bin") + sep, "lists": os.path.join(root, "lists") + sep,
              "lua": os.path.join(root, "lua") + sep, "~dp0": root + sep,
-             "gamefilter": "12", "gamefiltertcp": "12", "gamefilterudp": "12", "youtubewsoptions": ""}
+             "gamefilter": "12", "gamefiltertcp": "12", "gamefilterudp": "12"}
+    ws_opts, ws_profile = youtube_ws_vars(ws_mode, root)
+    table["youtubewsoptions"], table["youtubewsprofile"] = ws_opts, ws_profile
     # переменные, заданные в самом bat до строки запуска: set "LUA=%~dp0lua\"
     for l in lines[:start]:
         m = _SET_RE.match(l)
@@ -220,37 +261,79 @@ def parse_bat(path, root, errors=None):
     return tokens
 
 
-def load_strategies(root, errors=None):
-    """Все пресеты general*.bat: [{"name", "args"}]. Причины пропуска — в errors."""
+def load_strategies(root, errors=None, ws_mode=DEFAULT_WS):
+    """Все пресеты general*.bat: [{"name", "args", "bat", "ws"}]. Причины пропуска — в errors."""
     out = []
     for f in sorted(os.listdir(root), key=lambda x: x.lower().rsplit(".", 1)[0]):
         if f.lower().startswith("general") and f.lower().endswith(".bat"):
-            args = parse_bat(os.path.join(root, f), root, errors)
+            args = parse_bat(os.path.join(root, f), root, errors, ws_mode)
             if args:
-                out.append({"name": f[:-4], "args": args})
+                out.append({"name": f[:-4] + ("" if ws_mode == DEFAULT_WS else " [%s]" % ws_mode),
+                            "args": args, "bat": f, "ws": ws_mode})
     return out
 
 
 # ---------------------------------------------------------------- пользовательские списки (Telegram)
 
-def _rewrite(path, drop, add):
-    lines = []
-    if os.path.isfile(path):
-        lines = [l.rstrip("\r\n") for l in _read_text(path).splitlines()]
-    dropset = {d.lower() for d in drop}
-    kept = [l for l in lines if l.strip().lower() not in dropset]
-    while kept and not kept[-1].strip():
-        kept.pop()
-    kept += add
+def _write_lines(path, lines):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\r\n") as f:
-        f.write("\n".join(kept) + "\n")
+        f.write("\n".join(lines) + "\n")
+
+
+def _read_lines(path):
+    return [l.rstrip("\r\n") for l in _read_text(path).splitlines()] if os.path.isfile(path) else []
+
+
+def ensure_user_lists(root):
+    """Как service.bat :load_user_lists — пресеты ссылаются на эти файлы, без них winws2 не стартует."""
+    lists = os.path.join(root, "lists")
+    defaults = {
+        "ipset-exclude-user.txt": ["203.0.113.113/32"],
+        "list-general-user.txt": ["# Never leave this file empty", "domain.example.abc"],
+        "list-exclude-user.txt": ["domain.example.abc"],
+    }
+    created = []
+    for name, lines in defaults.items():
+        p = os.path.join(lists, name)
+        if not os.path.isfile(p):
+            _write_lines(p, lines)
+            created.append(name)
+    return created
 
 
 def ensure_telegram_rules(root, enabled):
     """Добавляет/убирает домены и диапазоны Telegram в пользовательские списки zapret."""
     lists = os.path.join(root, "lists")
-    _rewrite(os.path.join(lists, "list-general-user.txt"), TG_DOMAINS, TG_DOMAINS if enabled else [])
+    ensure_user_lists(root)
+    user = os.path.join(lists, "list-general-user.txt")
+    drop = {d.lower() for d in TG_DOMAINS}
+    lines = [l for l in _read_lines(user) if l.strip().lower() not in drop]
+    if enabled:
+        lines += TG_DOMAINS
+    if not any(l.strip() and not l.lstrip().startswith("#") for l in lines):   # файл не должен быть пустым
+        lines += ["domain.example.abc"]
+    _write_lines(user, lines)
+
     ipset = os.path.join(lists, "ipset-all.txt")
-    if os.path.isfile(ipset) or enabled:
-        _rewrite(ipset, TG_CIDRS, TG_CIDRS if enabled else [])
+    if os.path.isfile(ipset):
+        cur = _read_lines(ipset)
+        if cur:   # пустой файл = режим «any» (все IP) — его диапазонами Telegram не сужаем
+            dropc = set(TG_CIDRS)
+            cur = [l for l in cur if l.strip() not in dropc]
+            if enabled:
+                cur += TG_CIDRS
+            _write_lines(ipset, cur)
+
+
+def check_files(root):
+    """Список проблем с файлами пакета (чаще всего WinDivert64.sys удаляет антивирус)."""
+    bin_dir = os.path.join(root, "bin")
+    problems = []
+    if not any(f.lower().endswith(".sys") for f in os.listdir(bin_dir)):
+        problems.append("в bin нет WinDivert64.sys — вероятно, его удалил антивирус (Защитник Windows)")
+    if not os.path.isdir(os.path.join(root, "lua")):
+        problems.append("нет папки lua")
+    if not is_ascii(root):
+        problems.append("путь содержит не-ASCII символы: %s" % root)
+    return problems

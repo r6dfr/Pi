@@ -57,6 +57,8 @@ def _is_tcp_desync(b):
     ports = _tcp_ports(b)
     if ports is None or ports == "12":      # 12 — заглушка игрового фильтра
         return False
+    if any("wssize" in t or t == "--name=GooglevideoWS" for t in b):   # профиль YouTube WS — служебный, не трогаем
+        return False
     return any(t.startswith(LUA) or t.startswith("--dpi-desync=") for t in b)
 
 
