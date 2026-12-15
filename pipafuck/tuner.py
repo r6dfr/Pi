@@ -177,6 +177,9 @@ class Tuner:
         cfg = config.load()
         errors = []
         strategies = bundle.load_strategies(root, errors)
+        if bundle.IGNORED_VARS:
+            self.log("Опциональные переменные пресетов считаются пустыми: %s" %
+                     ", ".join("%" + v + "%" for v in sorted(bundle.IGNORED_VARS)))
         for e in errors[:6]:
             self.log("Пресет пропущен — %s" % e)
         if not strategies:

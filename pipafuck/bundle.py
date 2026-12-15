@@ -147,11 +147,21 @@ _ENGINE_RE = re.compile(r'winws2?\.exe"?\s*(--|\^\s*$)', re.I)
 _SET_RE = re.compile(r'^\s*set\s+"?([A-Za-z_][\w]*)=(.*?)"?\s*$', re.I)
 
 
-def _subst(text, table, bad, root):
+IGNORED_VARS = set()   # опциональные переменные, которые пришлось считать пустыми (для журнала)
+
+
+def _subst(text, table, bad, root, blank_standalone=False):
+    """Раскрывает %var% / !var!. Неизвестная переменная, стоящая отдельным аргументом (опциональная вставка вроде
+    %YoutubeWSProfile%), при blank_standalone заменяется пустой строкой; внутри пути — считается ошибкой."""
     def sub(mm):
         key = (mm.group(1) or mm.group(2)).lower()
         if key in table:
             return table[key]
+        src = mm.string
+        alone = (mm.start() == 0 or src[mm.start() - 1].isspace()) and (mm.end() == len(src) or src[mm.end()].isspace())
+        if blank_standalone and alone:
+            IGNORED_VARS.add(key)
+            return ""
         bad.append(key)
         return mm.group(0)
     text = re.sub(r"%~dp0", lambda _m: root + os.sep, text, flags=re.I)   # одинарная форма %~dp0
@@ -201,7 +211,7 @@ def parse_bat(path, root, errors=None):
     rest = joined[m.end():]
 
     bad = []
-    rest = _subst(rest, table, bad, root)
+    rest = _subst(rest, table, bad, root, blank_standalone=True)
     if bad:
         return fail("неизвестная переменная %s" % ", ".join("%" + b + "%" for b in sorted(set(bad))))
     tokens = [t for t in split_args(rest) if not t.startswith((">", "2>", "<"))]

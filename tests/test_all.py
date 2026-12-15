@@ -122,7 +122,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn("--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all", args)   # самая последняя строка
         self.assertEqual(args.count("--name=Youtube"), 1)
         self.assertTrue(all("%" not in a and not a.endswith("^") and a != "" for a in args))
-        names = [s["name"] for s in bundle.load_strategies(root)]
+        names = [s["name"] for s in bundle.load_strategies(root) if s["name"] in ("general", "general (ALT)")]
         self.assertEqual(names, ["general", "general (ALT)"])
 
     def test_parse_old_format(self):
@@ -130,6 +130,19 @@ class ParserTests(unittest.TestCase):
         args = bundle.parse_bat(os.path.join(root, "general.bat"), root)
         self.assertEqual(args[0], "--wf-tcp=80,443,12")
         self.assertIn("--dpi-desync-fake-quic=" + root + os.sep + "bin\\" + "quic_initial_www_google_com.bin", args)
+
+    def test_unknown_standalone_variable_is_blank(self):
+        """%YoutubeWSProfile% и подобные опциональные вставки не должны ронять разбор пресета."""
+        root = make_bundle()
+        p = os.path.join(root, "general (NEW).bat")
+        open(p, "w", encoding="utf-8").write(
+            GENERAL.replace("%YoutubeWSOptions%", "%YoutubeWSProfile%"))
+        errors = []
+        args = bundle.parse_bat(p, root, errors)
+        self.assertIsNotNone(args, errors)
+        self.assertNotIn("%YoutubeWSProfile%", args)
+        self.assertFalse(any("%" in a for a in args))
+        self.assertIn("youtubewsprofile", bundle.IGNORED_VARS)
 
     def test_unknown_variable_rejected(self):
         root = make_bundle()
