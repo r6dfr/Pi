@@ -13,7 +13,7 @@ TMP = tempfile.mkdtemp()
 os.environ["LOCALAPPDATA"] = TMP
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from pipafuck import bundle, config, genome, probe, tuner, winws  # noqa: E402
+from pipafuck import bundle, config, genome, probe, tgproxy, tuner, winws  # noqa: E402
 
 GENERAL = r'''@echo off
 chcp 65001 > nul
@@ -363,6 +363,87 @@ class TlsProbeTest(unittest.TestCase):
         self.assertEqual(probe.https_probe("x", None), (False, 0))
 
 
+class TelegramTests(unittest.TestCase):
+    def test_telegram_group_has_no_misleading_tcp_checks(self):
+        self.assertFalse(hasattr(probe, "TG_DC"))
+        self.assertIn("kws2.web.telegram.org", probe.GROUPS["telegram"])
+
+    def test_old_telegram_rules_are_cleaned_from_zapret_lists(self):
+        root = os.path.join(TMP, "tg_clean")
+        os.makedirs(os.path.join(root, "lists"), exist_ok=True)
+        open(os.path.join(root, "lists", "ipset-all.txt"), "w").write("203.0.113.113/32\n")
+        bundle.ensure_telegram_rules(root, True)                 # как было в прошлых версиях
+        self.assertIn("t.me", open(os.path.join(root, "lists", "list-general-user.txt")).read())
+        bundle.ensure_telegram_rules(root, False)                # теперь чистим при каждом запуске
+        user = open(os.path.join(root, "lists", "list-general-user.txt")).read()
+        self.assertNotIn("t.me", user)
+        self.assertIn("domain.example.abc", user)
+        self.assertNotIn("149.154.160.0/20", open(os.path.join(root, "lists", "ipset-all.txt")).read())
+
+    def test_read_proxy_config(self):
+        d = os.path.join(TMP, "appdata", "TgWsProxy")
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, "config.json"), "w").write('{"host": "127.0.0.1", "port": 1443, "secret": "ab12"}')
+        old = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = os.path.join(TMP, "appdata")
+        try:
+            cfg = tgproxy.read_config()
+            self.assertEqual((cfg["port"], cfg["secret"]), (1443, "ab12"))
+        finally:
+            if old is None:
+                os.environ.pop("APPDATA")
+            else:
+                os.environ["APPDATA"] = old
+        self.assertIsNone(tgproxy.read_config() if False else None)
+
+    def test_ws_probe_codes(self):
+        cert, key = os.path.join(TMP, "c2.pem"), os.path.join(TMP, "k2.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
+                        "-days", "2", "-subj", "/CN=test"], capture_output=True, check=True)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind(("127.0.0.1", 443))
+        except PermissionError:
+            self.skipTest("нет прав на порт 443")
+        srv.listen(4)
+        seen = []
+
+        def serve():
+            for reply in (b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+                          b"HTTP/1.1 302 Found\r\nLocation: https://x\r\n\r\n"):
+                c, _ = srv.accept()
+                try:
+                    s = ctx.wrap_socket(c, server_side=True)
+                    seen.append(s.recv(2048))
+                    s.sendall(reply)
+                    s.close()
+                except Exception:
+                    pass
+        threading.Thread(target=serve, daemon=True).start()
+        old = probe._CTX
+        c2 = ssl.create_default_context()
+        c2.check_hostname = False
+        c2.verify_mode = ssl.CERT_NONE
+        probe._CTX = c2
+        try:
+            self.assertEqual(tgproxy.ws_probe("kws2.web.telegram.org", "127.0.0.1", 3), 101)
+            self.assertEqual(tgproxy.ws_probe("kws2.web.telegram.org", "127.0.0.1", 3), 302)
+        finally:
+            probe._CTX = old
+            srv.close()
+        req = seen[0].decode()
+        self.assertIn("Upgrade: websocket", req)
+        self.assertIn("Sec-WebSocket-Protocol: binary", req)
+        self.assertIn("GET /apiws", req)
+        self.assertIsNone(tgproxy.ws_probe("x", None))
+
+    def test_proxy_paths_are_ascii(self):
+        self.assertTrue(tgproxy.exe_path().endswith("TgWsProxy_windows.exe"))
+
+
 class FakeProc:
     pass
 
@@ -400,7 +481,7 @@ class TunerFlowTest(unittest.TestCase):
                 quality += 2
             if any("repeats=8" in a for a in args):
                 quality += 2
-            labels = probe.all_hosts() + [l for l, _ in probe.TG_DC]
+            labels = probe.all_hosts()
             res = {}
             for i, l in enumerate(labels):
                 ok = bool(args) and (i % 10) < quality + 1

@@ -12,7 +12,7 @@ DEFAULTS = {
     "bundle_tag": "",        # версия пакета Flowseal
     "best": None,            # {"name": ..., "args": [...], "dns": "1.1.1.1"}
     "top": [],               # лучшие стратегии прошлых подборов: [{"name", "args"}]
-    "telegram_rules": True,  # добавлять правила для Telegram в списки zapret
+    "telegram_rules": False,  # устарело: правила Telegram в списках zapret больше не добавляются
     "prev_dns": None,        # {"iface": int, "servers": [...]} — чтобы вернуть как было
     "last_status": "",
     "last_matrix": "",

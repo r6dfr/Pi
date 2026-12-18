@@ -135,17 +135,15 @@ def dns_rank(current=()):
 GROUPS = {
     "youtube": ["www.youtube.com", "i.ytimg.com", "youtubei.googleapis.com", "yt3.ggpht.com",
                 "manifest.googlevideo.com", "redirector.googlevideo.com"],
-    "telegram": ["web.telegram.org", "t.me", "core.telegram.org", "telegram.org", "api.telegram.org"],
+    # kws*.web.telegram.org — домены, через которые tg-ws-proxy проводит трафик Telegram
+    "telegram": ["web.telegram.org", "t.me", "telegram.org", "kws1.web.telegram.org", "kws2.web.telegram.org",
+                 "kws4.web.telegram.org"],
     "discord": ["discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net", "discord.gg"],
     "other": ["www.instagram.com", "www.facebook.com", "x.com", "www.linkedin.com", "medium.com",
               "soundcloud.com", "www.notion.so", "www.bbc.com"],
 }
 WEIGHTS = {"youtube": 3, "telegram": 2, "discord": 2, "other": 1}
 TITLES = {"youtube": "YouTube", "telegram": "Telegram", "discord": "Discord", "other": "Прочее"}
-# TCP-соединение с дата-центрами Telegram (приложение ходит по IP, без SNI)
-TG_DC = [("tg-dc1", "149.154.175.53"), ("tg-dc2", "149.154.167.51"), ("tg-dc4", "149.154.167.91")]
-
-
 def all_hosts():
     return [h for hs in GROUPS.values() for h in hs]
 
@@ -154,7 +152,7 @@ def group_of_label(label):
     for g, hs in GROUPS.items():
         if label in hs:
             return g
-    return "telegram" if label.startswith("tg-dc") else None
+    return None
 
 
 def https_probe(host, ip, timeout=6.0):
@@ -199,8 +197,6 @@ def measure(resolved, timeout=6.0, workers=24):
     for hosts in GROUPS.values():
         for h in hosts:
             jobs.append((h, lambda h=h: https_probe(h, resolved.get(h), timeout)))
-    for label, ip in TG_DC:
-        jobs.append((label, lambda ip=ip: tcp_probe(ip)))
     with ThreadPoolExecutor(max_workers=workers) as ex:
         results = list(ex.map(lambda j: j[1](), jobs))
     return {j[0]: r for j, r in zip(jobs, results)}
@@ -218,7 +214,7 @@ def group_scores(m, reach):
     """({группа: %}, взвешенный итог %, среднее время мс). Недостижимые никем цели не считаются провалом."""
     per = {}
     for g, hosts in GROUPS.items():
-        labels = list(hosts) + ([l for l, _ in TG_DC] if g == "telegram" else [])
+        labels = list(hosts)
         ok = sum(1 for l in labels if m.get(l, (False, 0))[0])
         reach_g = sum(1 for l in labels if l in reach)
         denom = max(reach_g, math.ceil(len(labels) * 0.6), 1)

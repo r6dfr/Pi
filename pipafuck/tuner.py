@@ -4,7 +4,7 @@ import random
 import threading
 import time
 
-from . import bundle, config, genome, probe, winws
+from . import bundle, config, genome, probe, tgproxy, winws
 
 TARGET = 86
 MAX_ROUNDS = 6
@@ -89,7 +89,7 @@ class Tuner:
         created = bundle.ensure_user_lists(root)
         if created:
             self.log("Созданы служебные списки (как делает service.bat): %s" % ", ".join(created))
-        bundle.ensure_telegram_rules(root, cfg.get("telegram_rules", True))
+        bundle.ensure_telegram_rules(root, False)   # свои правила Telegram убираем: они мешают tg-ws-proxy и ничего не дают
         for problem in bundle.check_files(root):
             self.log("⚠ %s" % problem)
         if not winws.bfe_running():
@@ -336,6 +336,46 @@ class Tuner:
         self.status("%s: %s, итог %d%% (%s), DNS %s, проверено стратегий: %d%s%s" % (
             "ПРИМЕНЕНО" if ok else "НЕ УДАЛОСЬ ПРИМЕНИТЬ", best["name"], best["total"], fmt_groups(best["per"]),
             best["dns"] or "системный", len(tried), note, tail))
+
+    # ------------------------------------------------------------ Telegram (отдельный локальный прокси)
+    def tg_start(self):
+        if not tgproxy.installed():
+            self.set_progress("Скачиваю TG WS Proxy…")
+            self.log("Скачиваю tg-ws-proxy (Flowseal, лицензия MIT)…")
+            tgproxy.download(lambda d, t: self.set_progress("Скачиваю TG WS Proxy…", d, t))
+            self.log("TG WS Proxy сохранён: %s" % tgproxy.exe_path())
+        if tgproxy.running():
+            self.log("TG WS Proxy уже запущен (значок в трее, возле часов)")
+        else:
+            tgproxy.start()
+            self.log("TG WS Proxy запущен")
+        cfg = tgproxy.read_config(wait=8)
+        if cfg:
+            self.log("Прокси слушает %s:%s (MTProto). Подключить Telegram: правый клик по значку TG WS Proxy в трее → "
+                     "«Открыть в Telegram» (или кнопка в окне первого запуска)." % (cfg.get("host", "127.0.0.1"), cfg.get("port", 1443)))
+        else:
+            self.log("Окно/значок TG WS Proxy должны появиться в трее. Если ничего нет — антивирус мог заблокировать exe "
+                     "(он собран PyInstaller и часто даёт ложные срабатывания). Файл: %s" % tgproxy.exe_path())
+        self.status("Telegram: прокси запущен — подключите Telegram через значок в трее («Открыть в Telegram»)")
+
+    def tg_stop(self):
+        tgproxy.stop()
+        self.log("TG WS Proxy остановлен")
+
+    def check_telegram(self):
+        self.set_progress("Проверяю доступ к серверам Telegram (WebSocket)…")
+        res = tgproxy.check_ws(None)
+        ok = [h for h, c in res.items() if c == 101]
+        for h, c in res.items():
+            meaning = {101: "WebSocket доступен", 302: "WS закрыт (302) — прокси переключится на запасной путь"}.get(
+                c, "нет ответа" if c is None else "код %s" % c)
+            self.log("%s: %s" % (h, meaning))
+        if ok:
+            self.status("Telegram: WebSocket-доступ есть на %d из %d серверов — tg-ws-proxy должен работать" % (len(ok), len(res)))
+        elif any(c is not None for c in res.values()):
+            self.status("Telegram: серверы отвечают, но WebSocket закрыт — прокси будет работать через запасной путь (медленнее)")
+        else:
+            self.status("Telegram: серверы kws*.web.telegram.org недоступны напрямую. Запустите подбор (обход) и повторите проверку")
 
     # ------------------------------------------------------------ только DNS
     def tune_dns(self):
